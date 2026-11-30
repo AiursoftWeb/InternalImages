@@ -17,6 +17,7 @@ import urllib.request
 UTC = dt.timezone.utc
 STOP = threading.Event()
 LOG = logging.getLogger('gitlab-ci-collector')
+TERMINAL_JOB_STATUSES = frozenset({'SUCCESS', 'FAILED', 'CANCELED', 'SKIPPED'})
 
 
 class CollectorError(RuntimeError):
@@ -42,6 +43,27 @@ def setting(name, default, maximum):
     if not 1 <= value <= maximum:
         raise ValueError(f'{name} is outside its allowed range')
     return value
+
+
+def format_error(error):
+    return str(error) if isinstance(error, CollectorError) else type(error).__name__
+
+
+def normalize_lifecycle(queued, started, finished, status):
+    anomalies = []
+    if started and queued is None:
+        queued = started
+        anomalies.append('started_at without queued_at')
+    if started and queued and started < queued:
+        started = queued
+        anomalies.append('started_at < queued_at')
+    bound = started or queued
+    if finished and bound and finished < bound:
+        finished = bound
+        anomalies.append('finished_at < previous lifecycle timestamp')
+    if queued and finished is None and status.upper() in TERMINAL_JOB_STATUSES:
+        anomalies.append('queued terminal job has no finished_at')
+    return queued, started, finished, anomalies
 
 
 class Collector:
@@ -176,15 +198,16 @@ class Collector:
                 rows = []
                 observed = stamp(dt.datetime.now(UTC))
                 for job in pipeline['jobs']['nodes']:
+                    job_id = self.identifier(job['id'], 'Ci::Build')
                     q, s, f = [utc(job[key]) if job[key] else None
                                for key in ('queuedAt', 'startedAt', 'finishedAt')]
-                    if (s and (q is None or s < q)) or (f and (s or q) and f < (s or q)):
-                        raise CollectorError('Invalid API lifecycle timestamps')
-                    if q and not f and job['status'] in ('SUCCESS', 'FAILED', 'CANCELED', 'SKIPPED'):
-                        raise CollectorError('Queued terminal job has no finish time')
+                    q, s, f, anomalies = normalize_lifecycle(q, s, f, job['status'])
+                    if anomalies:
+                        LOG.warning('Normalized API lifecycle timestamps for %s pipeline=%s job=%s status=%s (%s)',
+                                    path, pipeline_id, job_id, job['status'].lower(), '; '.join(anomalies))
                     rows.append({'source': self.source, 'project_id': project_id, 'project_path': path,
                                  'pipeline_id': pipeline_id, 'pipeline_status': pipeline['status'].lower(),
-                                 'job_id': self.identifier(job['id'], 'Ci::Build'), 'name': job['name'],
+                                 'job_id': job_id, 'name': job['name'],
                                  'status': job['status'].lower(), 'web_path': job['webPath'],
                                  'runner_id': self.identifier(job['runner']['id'], 'Ci::Runner') if job['runner'] else None,
                                  'queued_at': stamp(q) if q else None, 'started_at': stamp(s) if s else None,
@@ -311,8 +334,8 @@ def main():
     while not STOP.is_set():
         try:
             collector.sync()
-        except (CollectorError, ValueError, KeyError, TypeError):
-            LOG.error('Collection failed; unconfirmed progress is retained')
+        except (CollectorError, ValueError, KeyError, TypeError) as error:
+            LOG.error('Collection failed (%s); unconfirmed progress is retained', format_error(error))
             if args.once:
                 return 1
         delay = max(collector.interval, collector.retry_after)
@@ -325,6 +348,6 @@ def main():
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except (CollectorError, ValueError, KeyError, TypeError):
-        LOG.error('Collector configuration or request failed')
+    except (CollectorError, ValueError, KeyError, TypeError) as error:
+        LOG.error('Collector configuration or request failed (%s)', format_error(error))
         raise SystemExit(1)
