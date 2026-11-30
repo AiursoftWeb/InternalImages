@@ -193,6 +193,15 @@ deploy_gitlab_ci_collector:
     IMAGE_NAME: "gitlab-ci-collector"
     CONTEXT: "./GitLabCiCollector"
 
+deploy_swarm_watchdog:
+  extends: .deploy_template
+  needs:
+    - job: deploy_anduinos_internal
+      optional: true
+  variables:
+    IMAGE_NAME: "swarm-watchdog"
+    CONTEXT: "./SwarmWatchDog"
+
 deploy_mcpo:
   extends: .deploy_template
   variables:

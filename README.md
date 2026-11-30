@@ -52,6 +52,7 @@ The release jobs in [`.gitlab-ci.yml`](.gitlab-ci.yml) define these image names 
 | [`paddleocr`](PaddleOCR/Dockerfile) | amd64 | CPU OCR service with warmed model cache. |
 | [`codexproxy`](CodexProxy/Dockerfile) | amd64 | Packaged local proxy source with authentication/startup patches. |
 | [`gitlab-ci-collector`](GitLabCiCollector/Dockerfile) | amd64, arm64 | GitLab CI event collection into ClickHouse. |
+| [`swarm-watchdog`](SwarmWatchDog/Dockerfile) | amd64, arm64 | Stateless Docker Swarm replica and container healthcheck watchdog bridged to AlertCenter. |
 | [`mcpo`](MCPO/Dockerfile) | amd64, arm64 | Open WebUI MCP-to-OpenAPI proxy with dependency/runtime updates. |
 
 [FunASR](FunASR/Dockerfile) and [FunASRRealtime](FunASRRealtime/Dockerfile) also have source build contexts, but no corresponding deploy jobs in the current pipeline. Their directories alone do not establish an automatically published image or a supported release-platform list.
@@ -106,6 +107,7 @@ Other image-specific inputs include:
 | `paddleocr` | `OCR_ACCESS_TOKEN`, `MAX_PDF_PAGES` and OCR routes in [main.py](PaddleOCR/main.py). |
 | `codexproxy` | Authentication import, persistent login directory and startup patches; see [CodexProxy](CodexProxy/README.md) and [entry point](CodexProxy/docker-entrypoint.sh). |
 | `gitlab-ci-collector` | GitLab/ClickHouse credentials and source selection; see [collector configuration](GitLabCiCollector/README.md). |
+| `swarm-watchdog` | Read-only `/var/run/docker.sock` mount and AlertCenter credentials; see [watchdog configuration](SwarmWatchDog/README.md). |
 | `mcpo` | Inherits the base proxy's command/configuration; [the Dockerfile](MCPO/Dockerfile) applies the dependency/runtime updates. |
 | `FunASR` / `FunASRRealtime` | Model, token, device and port inputs are declared in their [HTTP](FunASR/Dockerfile) and [WebSocket](FunASRRealtime/Dockerfile) build contexts; no release job is configured. |
 
@@ -143,6 +145,7 @@ Image publication and deployment to a running Box are separate steps. Do not cha
 
 - [CodexProxy](CodexProxy/README.md)
 - [GitLabCiCollector](GitLabCiCollector/README.md)
+- [SwarmWatchDog](SwarmWatchDog/README.md)
 
 Keep each component's detailed configuration, authentication, storage, recovery and testing instructions in its existing document. This root README provides the collection-level entry point; it does not replace those documents.
 
