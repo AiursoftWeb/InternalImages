@@ -201,9 +201,3 @@ deploy_swarm_watchdog:
   variables:
     IMAGE_NAME: "swarm-watchdog"
     CONTEXT: "./SwarmWatchDog"
-
-deploy_mcpo:
-  extends: .deploy_template
-  variables:
-    IMAGE_NAME: "mcpo"
-    CONTEXT: "./MCPO"
