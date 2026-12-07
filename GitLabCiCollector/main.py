@@ -235,10 +235,12 @@ class Collector:
             f"SELECT project_id,max(through) AS through FROM {self.database}.api_project_sync "
             f"WHERE source='{self.source}' GROUP BY project_id FORMAT JSONEachRow")}
         active = {}
-        for row in self.records(f"SELECT DISTINCT project_id,pipeline_id FROM {self.database}.api_jobs_latest "
-                                f"WHERE source='{self.source}' AND pipeline_status IN "
-                                "('created','pending','running','preparing','waiting_for_resource','waiting_for_callback','canceling') "
-                                'FORMAT JSONEachRow'):
+        for row in self.records(
+                f"SELECT DISTINCT project_id,pipeline_id FROM {self.database}.api_jobs_latest "
+                f"WHERE source='{self.source}' AND ("
+                "pipeline_status IN ('created','pending','running','preparing','waiting_for_resource','waiting_for_callback','canceling') "
+                "OR status IN ('pending','running','preparing','waiting_for_resource','waiting_for_callback','canceling')"
+                ") FORMAT JSONEachRow"):
             active.setdefault(int(row['project_id']), set()).add(int(row['pipeline_id']))
         count = 0
         # Batch lightweight change discovery, never nested jobs for every project.
