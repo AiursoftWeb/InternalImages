@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import unittest
 from typing import Any
@@ -82,7 +83,8 @@ class HaVoiceBridgeTests(unittest.TestCase):
             return {"ok": True}
 
         cfg = main.load_config(self._base_env())
-        bridge = main.HaVoiceBridge(cfg, http_fn=fake_http)
+        fixed_now = datetime(2026, 12, 18, 13, 1, 5, tzinfo=timezone.utc)
+        bridge = main.HaVoiceBridge(cfg, http_fn=fake_http, now_fn=lambda: fixed_now)
         bridge.busy_rooms.add("sensor.xiaomi_x10a_0e32_conversation")
 
         state = {
@@ -113,7 +115,8 @@ class HaVoiceBridgeTests(unittest.TestCase):
             return {}
 
         cfg = main.load_config(self._base_env())
-        bridge = main.HaVoiceBridge(cfg, http_fn=fake_http)
+        now_box = [datetime(2026, 12, 18, 12, 3, 8, tzinfo=timezone.utc)]
+        bridge = main.HaVoiceBridge(cfg, http_fn=fake_http, now_fn=lambda: now_box[0])
 
         state = {
             "state": "把书房窗帘拉上",
@@ -136,12 +139,34 @@ class HaVoiceBridgeTests(unittest.TestCase):
         self.assertFalse(handled_dup)
         self.assertEqual(len(calls), 3)
 
-        # Same utterance with a newer timestamp must trigger again
+        # Reload event missing attributes.timestamp (only last_updated) must be ignored
+        reload_without_ts = {
+            "state": "把书房窗帘拉上",
+            "last_updated": "2026-12-18T15:23:53.859098+00:00",
+            "attributes": {"content": "把书房窗帘拉上"},
+        }
+        self.assertFalse(bridge.handle_state_object_sync("sensor.xiaomi_x10a_0e32_conversation", reload_without_ts))
+        self.assertEqual(len(calls), 3)
+
+        # Stale utterance (> 60s old) must be ignored even if never seen before
+        now_box[0] = datetime(2026, 12, 18, 15, 24, 0, tzinfo=timezone.utc)
+        stale_state = {
+            "state": "你想吃烤红薯吗",
+            "attributes": {
+                "content": "你想吃烤红薯吗",
+                "timestamp": "2026-12-18T13:41:23.203000+00:00",
+            },
+        }
+        self.assertFalse(bridge.handle_state_object_sync("sensor.xiaomi_x10a_0e32_conversation", stale_state))
+        self.assertEqual(len(calls), 3)
+
+        # Same utterance with a fresh newer timestamp must trigger again
+        now_box[0] = datetime(2026, 12, 18, 15, 25, 2, tzinfo=timezone.utc)
         state2 = {
             "state": "把书房窗帘拉上",
             "attributes": {
                 "content": "把书房窗帘拉上",
-                "timestamp": "2026-12-18T12:05:00.000000+00:00",
+                "timestamp": "2026-12-18T15:25:00.000000+00:00",
             },
         }
         handled_repeat = bridge.handle_state_object_sync("sensor.xiaomi_x10a_0e32_conversation", state2)
