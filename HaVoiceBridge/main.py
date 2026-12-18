@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -47,7 +48,7 @@ class BridgeConfig:
     wake_prefixes: list[str]
     max_tts_chunk_chars: int
     prompt_template: str
-    speak_busy_notice: bool
+    ignore_regex: str = ""
 
 
 def parse_bool(raw: str | None, default: bool) -> bool:
@@ -69,7 +70,7 @@ def load_config(env: dict[str, str] | None = None) -> BridgeConfig:
     wake_prefixes = [p.strip() for p in e.get("WAKE_PREFIXES", "").split(",") if p.strip()]
     max_tts_chunk_chars = max(40, int(e.get("MAX_TTS_CHUNK_CHARS", "180") or "180"))
     prompt_template = e.get("PROMPT_TEMPLATE", "[{room}语音] {text}").strip() or "[{room}语音] {text}"
-    speak_busy_notice = parse_bool(e.get("SPEAK_BUSY_NOTICE"), True)
+    ignore_regex = e.get("IGNORE_REGEX", "").strip()
 
     rooms: list[RoomBinding] = []
     rooms_json = e.get("ROOMS_JSON", "").strip()
@@ -121,7 +122,7 @@ def load_config(env: dict[str, str] | None = None) -> BridgeConfig:
         wake_prefixes=wake_prefixes,
         max_tts_chunk_chars=max_tts_chunk_chars,
         prompt_template=prompt_template,
-        speak_busy_notice=speak_busy_notice,
+        ignore_regex=ignore_regex,
     )
 
 
@@ -143,12 +144,18 @@ def clean_for_tts(text: str) -> str:
     """Strip Markdown noise so XiaoAi reads replies naturally."""
     # Remove fenced code blocks completely
     s = re.sub(r"```[\s\S]*?```", " ", text)
+    # Remove parenthesized Home Assistant entity IDs like （climate.lumi_mcn02_3cf4_air_conditioner）
+    s = re.sub(r"[（(]\s*[a-z_]+\.[a-z0-9_]+\s*[）)]", "", s)
+    # Remove bare Home Assistant entity IDs
+    s = re.sub(r"\b(?:climate|light|switch|sensor|binary_sensor|button|cover|fan|humidifier|vacuum|media_player|text|water_heater|weather)\.[a-z0-9_]+\b", "", s)
     # Replace markdown links [label](url) -> label
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     # Remove inline code backticks and bold/italic markers
     s = re.sub(r"[`*_~#>|]+", "", s)
     # Remove raw URLs
     s = re.sub(r"https?://\S+", "", s)
+    # Remove leading markdown list dashes
+    s = re.sub(r"(?m)^\s*[-•]\s+", "", s)
     # Collapse whitespace/newlines into natural pauses
     s = re.sub(r"\n+", "。", s)
     s = re.sub(r"\s{2,}", " ", s)
@@ -220,6 +227,9 @@ class HaVoiceBridge:
         self.rooms_by_entity = {r.conversation_entity: r for r in config.rooms}
         self.last_seen_ts: dict[str, str] = {}
         self.busy_rooms: set[str] = set()
+        self.queued_utterances: dict[str, deque[str]] = {}
+        self._resolved_default_session_id: str | None = None
+        self._ignore_pattern = re.compile(config.ignore_regex) if config.ignore_regex else None
 
     @property
     def ha_headers(self) -> dict[str, str]:
@@ -264,6 +274,36 @@ class HaVoiceBridge:
                 # Approximate speaking duration (~4.5 chars/sec) so chunks don't cut each other off.
                 time.sleep(max(1.5, min(12.0, len(chunk) / 4.5)))
 
+    def resolve_session_id_for_steer(self, room: RoomBinding) -> str | None:
+        model = (room.model or self.config.openai_model).strip()
+        if model and model.lower() != "default" and not model.lower().startswith(("gpt-", "claude-", "gemini-")):
+            return model
+        if self._resolved_default_session_id:
+            return self._resolved_default_session_id
+        try:
+            resp = self.http_fn(f"{self.config.openai_base_url}/models", self.openai_headers, None, 10)
+            if isinstance(resp, dict):
+                for item in resp.get("data") or []:
+                    if item.get("id") == "default":
+                        title = str(item.get("title") or "")
+                        m = re.search(r"\(([A-Za-z0-9_\-]+)\)", title)
+                        if m:
+                            self._resolved_default_session_id = m.group(1)
+                            return self._resolved_default_session_id
+        except Exception as ex:
+            logger.debug("Failed to resolve default session ID from /v1/models: %s", ex)
+        return None
+
+    def steer_lighthappier(self, room: RoomBinding, utterance: str) -> bool:
+        session_id = self.resolve_session_id_for_steer(room)
+        if not session_id:
+            return False
+        prompt = self.config.prompt_template.format(room=room.name, text=utterance)
+        url = f"{self.config.openai_base_url}/sessions/{session_id}/messages"
+        self.http_fn(url, self.openai_headers, {"text": prompt}, 15)
+        logger.info("[%s] Steered active session %s with: %s", room.name, session_id, utterance)
+        return True
+
     def ask_lighthappier(self, room: RoomBinding, utterance: str) -> str:
         prompt = self.config.prompt_template.format(room=room.name, text=utterance)
         model = room.model or self.config.openai_model
@@ -299,29 +339,46 @@ class HaVoiceBridge:
         if not utterance:
             return False
 
-        if entity_id in self.busy_rooms:
-            logger.info("[%s] Busy, skipping overlapping utterance: %s", room.name, utterance)
-            if self.config.speak_busy_notice:
-                try:
-                    self.speak(room, "我正在处理上一句，稍等一下。")
-                except Exception as ex:
-                    logger.warning("[%s] Failed to speak busy notice: %s", room.name, ex)
+        if self._ignore_pattern and self._ignore_pattern.search(utterance):
+            logger.info("[%s] Ignored utterance by IGNORE_REGEX: %s", room.name, utterance)
             return False
 
-        self.busy_rooms.add(entity_id)
-        try:
-            logger.info("[%s] Heard: %s (ts=%s)", room.name, utterance, ts)
+        if entity_id in self.busy_rooms:
             if self.config.interrupt_speaker and room.media_player_entity:
                 try:
                     self.call_ha_service("media_player", "media_pause", {"entity_id": room.media_player_entity})
                 except Exception as ex:
-                    logger.debug("[%s] Interrupt media_pause failed: %s", room.name, ex)
+                    logger.debug("[%s] Interrupt media_pause failed during steer: %s", room.name, ex)
+            try:
+                if self.steer_lighthappier(room, utterance):
+                    return True
+            except Exception as ex:
+                logger.warning("[%s] Live steer failed, falling back to queue: %s", room.name, ex)
 
-            reply = self.ask_lighthappier(room, utterance)
-            if reply:
-                self.speak(room, reply)
-            else:
-                logger.warning("[%s] Empty reply received for utterance: %s", room.name, utterance)
+            q = self.queued_utterances.setdefault(entity_id, deque(maxlen=3))
+            q.append(utterance)
+            logger.info("[%s] Queued utterance while busy (depth=%d): %s", room.name, len(q), utterance)
+            return True
+
+        self.busy_rooms.add(entity_id)
+        try:
+            current: str | None = utterance
+            while current is not None:
+                logger.info("[%s] Heard: %s (ts=%s)", room.name, current, ts)
+                if self.config.interrupt_speaker and room.media_player_entity:
+                    try:
+                        self.call_ha_service("media_player", "media_pause", {"entity_id": room.media_player_entity})
+                    except Exception as ex:
+                        logger.debug("[%s] Interrupt media_pause failed: %s", room.name, ex)
+
+                reply = self.ask_lighthappier(room, current)
+                if reply:
+                    self.speak(room, reply)
+                else:
+                    logger.warning("[%s] Empty reply received for utterance: %s", room.name, current)
+
+                q = self.queued_utterances.get(entity_id)
+                current = q.popleft() if q else None
             return True
         except Exception as ex:
             logger.error("[%s] Bridge error: %s", room.name, ex)
