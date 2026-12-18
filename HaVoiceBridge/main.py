@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -49,6 +50,7 @@ class BridgeConfig:
     max_tts_chunk_chars: int
     prompt_template: str
     ignore_regex: str = ""
+    max_utterance_age_seconds: int = 60
 
 
 def parse_bool(raw: str | None, default: bool) -> bool:
@@ -71,6 +73,7 @@ def load_config(env: dict[str, str] | None = None) -> BridgeConfig:
     max_tts_chunk_chars = max(40, int(e.get("MAX_TTS_CHUNK_CHARS", "180") or "180"))
     prompt_template = e.get("PROMPT_TEMPLATE", "[{room}语音] {text}").strip() or "[{room}语音] {text}"
     ignore_regex = e.get("IGNORE_REGEX", "").strip()
+    max_utterance_age_seconds = max(5, int(e.get("MAX_UTTERANCE_AGE_SECONDS", "60") or "60"))
 
     rooms: list[RoomBinding] = []
     rooms_json = e.get("ROOMS_JSON", "").strip()
@@ -123,6 +126,7 @@ def load_config(env: dict[str, str] | None = None) -> BridgeConfig:
         max_tts_chunk_chars=max_tts_chunk_chars,
         prompt_template=prompt_template,
         ignore_regex=ignore_regex,
+        max_utterance_age_seconds=max_utterance_age_seconds,
     )
 
 
@@ -192,13 +196,27 @@ def split_tts_chunks(text: str, max_chars: int = 180) -> list[str]:
     return chunks
 
 
+def parse_iso_utc(raw_ts: str) -> datetime | None:
+    if not raw_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def extract_utterance(state_obj: dict[str, Any] | None) -> tuple[str, str]:
-    """Extract (utterance_text, dedup_timestamp) from a Home Assistant state object."""
+    """Extract (utterance_text, speech_timestamp) strictly from attributes.timestamp."""
     if not state_obj:
         return "", ""
     attrs = state_obj.get("attributes") or {}
     content = str(attrs.get("content") or state_obj.get("state") or "").strip()
-    ts = str(attrs.get("timestamp") or state_obj.get("last_updated") or state_obj.get("last_changed") or "").strip()
+    # Never fall back to HA's last_updated/last_changed: xiaomi_miot reloads update
+    # last_updated without new speech and would replay hours-old utterances.
+    ts = str(attrs.get("timestamp") or "").strip()
     return content, ts
 
 
@@ -221,11 +239,12 @@ def http_json_request(
 
 
 class HaVoiceBridge:
-    def __init__(self, config: BridgeConfig, http_fn=http_json_request) -> None:
+    def __init__(self, config: BridgeConfig, http_fn=http_json_request, now_fn=None) -> None:
         self.config = config
         self.http_fn = http_fn
+        self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.rooms_by_entity = {r.conversation_entity: r for r in config.rooms}
-        self.last_seen_ts: dict[str, str] = {}
+        self.last_seen_dt: dict[str, datetime] = {}
         self.busy_rooms: set[str] = set()
         self.queued_utterances: dict[str, deque[str]] = {}
         self._resolved_default_session_id: str | None = None
@@ -251,8 +270,9 @@ class HaVoiceBridge:
                 st = self.http_fn(f"{self.config.ha_url}/api/states/{entity_id}", self.ha_headers, None, 15)
                 if isinstance(st, dict):
                     _, ts = extract_utterance(st)
-                    if ts:
-                        self.last_seen_ts[entity_id] = ts
+                    dt = parse_iso_utc(ts)
+                    if dt is not None:
+                        self.last_seen_dt[entity_id] = dt
                         logger.info("Seeded %s at timestamp=%s", entity_id, ts)
             except Exception as ex:
                 logger.warning("Failed to seed initial state for %s: %s", entity_id, ex)
@@ -331,9 +351,28 @@ class HaVoiceBridge:
             return False
 
         raw_text, ts = extract_utterance(new_state)
-        if not ts or self.last_seen_ts.get(entity_id) == ts:
+        speech_dt = parse_iso_utc(ts)
+        if speech_dt is None:
             return False
-        self.last_seen_ts[entity_id] = ts
+
+        prev_dt = self.last_seen_dt.get(entity_id)
+        if prev_dt is not None and speech_dt <= prev_dt:
+            return False
+
+        age_seconds = (self.now_fn() - speech_dt).total_seconds()
+        if age_seconds > self.config.max_utterance_age_seconds:
+            logger.info(
+                "[%s] Ignoring stale utterance (age=%.0fs > %ds, ts=%s): %s",
+                room.name,
+                age_seconds,
+                self.config.max_utterance_age_seconds,
+                ts,
+                raw_text,
+            )
+            self.last_seen_dt[entity_id] = speech_dt
+            return False
+
+        self.last_seen_dt[entity_id] = speech_dt
 
         utterance = match_wake_prefix(raw_text, self.config.wake_prefixes)
         if not utterance:
