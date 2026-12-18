@@ -52,11 +52,13 @@ class HaVoiceBridgeTests(unittest.TestCase):
         self.assertIsNone(main.match_wake_prefix("打开客厅灯", ["问西西"]))
 
     def test_clean_and_split_tts(self) -> None:
-        raw = "好的！**书房窗帘**已关闭。\n查看 [详情](https://example.com) 和 `code`。\n```python\nprint(1)\n```"
+        raw = "好的！已向主卧空调（climate.lumi_mcn02_3cf4_air_conditioner）下发指令。\n- **书房窗帘**已关闭。\n查看 [详情](https://example.com) 和 `code`。\n```python\nprint(1)\n```"
         cleaned = main.clean_for_tts(raw)
         self.assertNotIn("**", cleaned)
         self.assertNotIn("https://", cleaned)
         self.assertNotIn("print(1)", cleaned)
+        self.assertNotIn("climate.lumi_mcn02_3cf4_air_conditioner", cleaned)
+        self.assertIn("已向主卧空调下发指令", cleaned)
         self.assertIn("书房窗帘已关闭", cleaned)
 
         long_text = "第一句话很长。" * 25
@@ -64,6 +66,38 @@ class HaVoiceBridgeTests(unittest.TestCase):
         self.assertGreater(len(chunks), 1)
         for c in chunks:
             self.assertLessEqual(len(c), 40)
+
+    def test_live_steer_when_busy_resolves_default_session(self) -> None:
+        calls: list[tuple[str, Any]] = []
+
+        def fake_http(url: str, headers: dict[str, str], payload: Any, timeout: int) -> Any:
+            calls.append((url, payload))
+            if url.endswith("/v1/models"):
+                return {
+                    "object": "list",
+                    "data": [
+                        {"id": "default", "title": "Default session (sess-living-room)"}
+                    ],
+                }
+            return {"ok": True}
+
+        cfg = main.load_config(self._base_env())
+        bridge = main.HaVoiceBridge(cfg, http_fn=fake_http)
+        bridge.busy_rooms.add("sensor.xiaomi_x10a_0e32_conversation")
+
+        state = {
+            "state": "不用管空调了，说说怎么做烤红薯",
+            "attributes": {
+                "content": "不用管空调了，说说怎么做烤红薯",
+                "timestamp": "2026-12-18T13:01:00.000000+00:00",
+            },
+        }
+        handled = bridge.handle_state_object_sync("sensor.xiaomi_x10a_0e32_conversation", state)
+        self.assertTrue(handled)
+        self.assertEqual(calls[0][0], "http://192.168.50.135:8123/api/services/media_player/media_pause")
+        self.assertEqual(calls[1][0], "http://lighthappier_app:5000/v1/models")
+        self.assertEqual(calls[2][0], "http://lighthappier_app:5000/v1/sessions/sess-living-room/messages")
+        self.assertEqual(calls[2][1]["text"], "[客厅语音] 不用管空调了，说说怎么做烤红薯")
 
     def test_end_to_end_interrupt_ask_and_speak_with_dedup(self) -> None:
         calls: list[tuple[str, Any]] = []
