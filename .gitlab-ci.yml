@@ -32,18 +32,6 @@ test_codexproxy:
         - CodexProxy/**/*
         - .gitlab-ci.yml
 
-test_ha_voice_bridge:
-  stage: test
-  script:
-    - python3 -m unittest discover -s "$CI_PROJECT_DIR/HaVoiceBridge" -v
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "master"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH'
-      changes:
-        - HaVoiceBridge/**/*
-        - .gitlab-ci.yml
-
 .deploy_template:
   stage: deploy
   variables:
@@ -204,13 +192,3 @@ deploy_gitlab_ci_collector:
   variables:
     IMAGE_NAME: "gitlab-ci-collector"
     CONTEXT: "./GitLabCiCollector"
-
-deploy_ha_voice_bridge:
-  extends: .deploy_template
-  needs:
-    - job: test_ha_voice_bridge
-    - job: deploy_anduinos_internal
-      optional: true
-  variables:
-    IMAGE_NAME: "ha-voice-bridge"
-    CONTEXT: "./HaVoiceBridge"
