@@ -32,6 +32,18 @@ test_codexproxy:
         - CodexProxy/**/*
         - .gitlab-ci.yml
 
+test_wyoming_bridge:
+  stage: test
+  script:
+    - python3 -m unittest discover -s "$CI_PROJECT_DIR/WyomingBridge" -v
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+      changes:
+        - WyomingBridge/**/*
+        - .gitlab-ci.yml
+
 test_ha_voice_bridge:
   stage: test
   script:
@@ -204,6 +216,16 @@ deploy_gitlab_ci_collector:
   variables:
     IMAGE_NAME: "gitlab-ci-collector"
     CONTEXT: "./GitLabCiCollector"
+
+deploy_wyoming_bridge:
+  extends: .deploy_template
+  needs:
+    - job: test_wyoming_bridge
+    - job: deploy_anduinos_internal
+      optional: true
+  variables:
+    IMAGE_NAME: "wyoming-bridge"
+    CONTEXT: "./WyomingBridge"
 
 deploy_ha_voice_bridge:
   extends: .deploy_template

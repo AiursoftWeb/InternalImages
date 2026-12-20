@@ -980,7 +980,7 @@ async def wait_for_job(request: TTSJobRequest, http_request: Request):
             return await asyncio.to_thread(job_audio, job['id'])
         if job['status'] in ['failed', 'expired']:
             raise HTTPException(502, job.get('error') or 'Audio has expired. Please retry.')
-        await asyncio.sleep(.5)
+        await asyncio.sleep(.05)
         job = await asyncio.to_thread(job_status, job['id'])
     raise HTTPException(504, 'Synthesis is still queued. Retry reuses the same job.',
                         headers={'X-TTS-Job-Id': job['id'], 'Retry-After': '5'})
