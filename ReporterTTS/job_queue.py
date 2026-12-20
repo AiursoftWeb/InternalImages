@@ -261,7 +261,7 @@ def run_worker(data_dir, settings, reader):
         while not stop.is_set():
             job = queue.claim()
             if job is None:
-                stop.wait(.25)
+                stop.wait(.05)
                 continue
             payload = json.loads(job['payload'])
             fmt = payload.pop('response_format')
