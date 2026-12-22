@@ -10,7 +10,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -108,13 +111,118 @@ _MATCHA_WORD_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+_MATCHA_ACRONYM_SPACED: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bPR\b"), "P R"),
+    (re.compile(r"\bOTA\b"), "O T A"),
+    (re.compile(r"\bSSH\b"), "S S H"),
+    (re.compile(r"\bAPI\b"), "A P I"),
+    (re.compile(r"\bTTS\b"), "T T S"),
+    (re.compile(r"\bSTT\b"), "S T T"),
+    (re.compile(r"\bNAS\b"), "N A S"),
+    (re.compile(r"\bDNS\b"), "D N S"),
+    (re.compile(r"\bVPN\b"), "V P N"),
+    (re.compile(r"\bRAM\b"), "R A M"),
+    (re.compile(r"\bSSD\b"), "S S D"),
+]
+
+
 def normalize_text_for_matcha(text: str) -> str:
-    """Replace common OOV acronyms/names so Matcha-Icefall zh-en reads cleanly without skipping words."""
+    """Replace common OOV acronyms/camelCase names so Matcha-Icefall zh-en reads cleanly without skipping words."""
     out = text
     for pattern, repl in _MATCHA_WORD_REPLACEMENTS:
         out = pattern.sub(repl, out)
+    # Split camelCase / PascalCase compounds (e.g. ProArt -> Pro Art, GitHub -> Git Hub) to avoid lexicon OOV skips
+    out = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", out)
+    out = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", out)
+    # Add space between CJK and Latin letters
+    out = re.sub(r"([\u4e00-\u9fff])([A-Za-z])", r"\1 \2", out)
+    out = re.sub(r"([A-Za-z])([\u4e00-\u9fff])", r"\1 \2", out)
+    for pattern, repl in _MATCHA_ACRONYM_SPACED:
+        out = pattern.sub(repl, out)
     out = re.sub(r"\s+", " ", out).strip()
     return out
+
+
+def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample 16-bit signed mono PCM to dst_rate (uses ffmpeg when available, linear interpolation fallback)."""
+    if not pcm or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return pcm
+    if shutil.which("ffmpeg"):
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                str(src_rate),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-f",
+                "s16le",
+                "-ar",
+                str(dst_rate),
+                "-ac",
+                "1",
+                "pipe:1",
+            ],
+            input=pcm,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    # Pure-Python linear interpolation fallback (guarantees deterministic behavior in minimal test envs)
+    n_in = len(pcm) // 2
+    if n_in == 0:
+        return b""
+    samples = struct.unpack(f"<{n_in}h", pcm[: n_in * 2])
+    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
+    ratio = (n_in - 1) / max(n_out - 1, 1) if n_in > 1 else 0.0
+    out_samples: list[int] = []
+    for i in range(n_out):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        s0 = samples[idx]
+        s1 = samples[idx + 1] if idx + 1 < n_in else s0
+        val = int(round(s0 + (s1 - s0) * frac))
+        out_samples.append(max(-32768, min(32767, val)))
+    return struct.pack(f"<{len(out_samples)}h", *out_samples)
+
+
+def decode_mp3_to_pcm16_mono_sync(mp3_bytes: bytes, dst_rate: int = 24000) -> bytes:
+    """Decode MP3 audio bytes to 16-bit signed mono PCM at dst_rate via ffmpeg."""
+    if not mp3_bytes:
+        return b""
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "mp3",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-ar",
+            str(dst_rate),
+            "-ac",
+            "1",
+            "pipe:1",
+        ],
+        input=mp3_bytes,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg mp3 decode failed ({proc.returncode}): {err}")
+    return proc.stdout
 
 
 def split_sentences_for_streaming(text: str, max_segment_chars: int = 80) -> list[str]:
@@ -272,6 +380,14 @@ class BridgeConfig:
     local_tts_threads: int = 4
     local_tts_speed: float = 1.08
 
+    edge_tts_enabled: bool = False
+    edge_tts_voice_name: str = "edge-xiaoyi"
+    edge_tts_ms_voice: str = "zh-CN-XiaoyiNeural"
+    edge_tts_rate: str = "+6%"
+    edge_tts_first_chunk_timeout_seconds: float = 4.0
+    edge_tts_total_timeout_seconds: float = 10.0
+    edge_tts_cooldown_seconds: float = 14400.0
+
     @classmethod
     def from_env(cls) -> "BridgeConfig":
         return cls(
@@ -299,6 +415,16 @@ class BridgeConfig:
             local_tts_voice_name=os.environ.get("LOCAL_TTS_VOICE_NAME", "matcha-zh-en").strip() or "matcha-zh-en",
             local_tts_threads=env_int("LOCAL_TTS_THREADS", 4, minimum=1),
             local_tts_speed=env_float("LOCAL_TTS_SPEED", 1.08, minimum=0.5),
+            edge_tts_enabled=env_bool("EDGE_TTS_ENABLED", False),
+            edge_tts_voice_name=os.environ.get("EDGE_TTS_VOICE_NAME", "edge-xiaoyi").strip() or "edge-xiaoyi",
+            edge_tts_ms_voice=os.environ.get("EDGE_TTS_MS_VOICE", "zh-CN-XiaoyiNeural").strip()
+            or "zh-CN-XiaoyiNeural",
+            edge_tts_rate=os.environ.get("EDGE_TTS_RATE", "+6%").strip() or "+6%",
+            edge_tts_first_chunk_timeout_seconds=env_float(
+                "EDGE_TTS_FIRST_CHUNK_TIMEOUT_SECONDS", 4.0, minimum=0.5
+            ),
+            edge_tts_total_timeout_seconds=env_float("EDGE_TTS_TOTAL_TIMEOUT_SECONDS", 10.0, minimum=1.0),
+            edge_tts_cooldown_seconds=env_float("EDGE_TTS_COOLDOWN_SECONDS", 14400.0, minimum=1.0),
         )
 
 
@@ -375,6 +501,162 @@ class LocalMatchaTts:
             return b""
         arr = self._np.clip(self._np.array(samples, dtype=self._np.float32), -1.0, 1.0)
         return (arr * 32767.0).astype(self._np.int16).tobytes()
+
+
+class EdgeTtsWithCircuitBreaker:
+    """Microsoft Edge-TTS (e.g. zh-CN-XiaoyiNeural) with instant 4-hour circuit breaker to local Matcha-zh-en."""
+
+    def __init__(
+        self,
+        cfg: BridgeConfig,
+        fallback_local_tts: LocalMatchaTts | None = None,
+        clock: Callable[[], float] | None = None,
+        edge_pcm_fetcher: Any = None,
+    ) -> None:
+        self.cfg = cfg
+        self.voice_name = cfg.edge_tts_voice_name
+        self.ms_voice = cfg.edge_tts_ms_voice
+        self.sample_rate = 24000
+        self.fallback_local_tts = fallback_local_tts
+        self._clock = clock or time.monotonic
+        self._edge_pcm_fetcher = edge_pcm_fetcher
+        self._edge_tts_mod: Any = None
+        self._blocked_until: float = 0.0
+        self._was_tripped: bool = False
+        self.trip_count: int = 0
+        self.available: bool = False
+        self._init_provider()
+
+    def _init_provider(self) -> None:
+        if not self.cfg.edge_tts_enabled:
+            return
+        if self._edge_pcm_fetcher is not None:
+            self.available = True
+            return
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+        except ImportError as exc:
+            LOG.warning("Edge-TTS requested but edge_tts package unavailable (%s); disabling", exc)
+            return
+        if not shutil.which("ffmpeg"):
+            LOG.warning("Edge-TTS requested but ffmpeg binary unavailable; disabling")
+            return
+        self._edge_tts_mod = edge_tts
+        self.available = True
+        LOG.info(
+            "Edge-TTS ready (voice=%s -> %s, rate=%s, first_timeout=%.1fs, cooldown=%.1fh, fallback=%s)",
+            self.voice_name,
+            self.ms_voice,
+            self.cfg.edge_tts_rate,
+            self.cfg.edge_tts_first_chunk_timeout_seconds,
+            self.cfg.edge_tts_cooldown_seconds / 3600.0,
+            self.fallback_local_tts.voice_name
+            if (self.fallback_local_tts and self.fallback_local_tts.available)
+            else "none",
+        )
+
+    def is_blocked(self) -> bool:
+        return self._clock() < self._blocked_until
+
+    def remaining_cooldown_seconds(self) -> float:
+        return max(0.0, self._blocked_until - self._clock())
+
+    def _trip(self, reason: str) -> None:
+        now = self._clock()
+        self._blocked_until = now + self.cfg.edge_tts_cooldown_seconds
+        self._was_tripped = True
+        self.trip_count += 1
+        fallback_name = (
+            self.fallback_local_tts.voice_name
+            if (self.fallback_local_tts and self.fallback_local_tts.available)
+            else "none"
+        )
+        LOG.warning(
+            "Edge-TTS failed (%s); circuit breaker OPEN for %.1fh (trip #%d) -> falling back to local %s",
+            reason,
+            self.cfg.edge_tts_cooldown_seconds / 3600.0,
+            self.trip_count,
+            fallback_name,
+        )
+
+    async def _fetch_edge_pcm_24k(self, text: str) -> bytes:
+        if self._edge_pcm_fetcher is not None:
+            res = self._edge_pcm_fetcher(text)
+            if asyncio.iscoroutine(res):
+                return await asyncio.wait_for(res, timeout=self.cfg.edge_tts_total_timeout_seconds)
+            return res
+
+        assert self._edge_tts_mod is not None
+        comm = self._edge_tts_mod.Communicate(text, self.ms_voice, rate=self.cfg.edge_tts_rate)
+        mp3_buf = bytearray()
+        deadline = self._clock() + self.cfg.edge_tts_total_timeout_seconds
+        stream_iter = comm.stream().__aiter__()
+        got_first_audio = False
+        try:
+            while True:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise TimeoutError(f"Edge-TTS exceeded total timeout {self.cfg.edge_tts_total_timeout_seconds:.1f}s")
+                step_timeout = (
+                    min(remaining, self.cfg.edge_tts_first_chunk_timeout_seconds)
+                    if not got_first_audio
+                    else remaining
+                )
+                try:
+                    chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=step_timeout)
+                except StopAsyncIteration:
+                    break
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    got_first_audio = True
+                    mp3_buf.extend(chunk["data"])
+        finally:
+            aclose = getattr(stream_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+
+        if not mp3_buf:
+            raise RuntimeError("Edge-TTS returned empty audio stream")
+        return await asyncio.to_thread(decode_mp3_to_pcm16_mono_sync, bytes(mp3_buf), self.sample_rate)
+
+    async def _fallback_pcm_24k(self, text: str) -> bytes:
+        if not self.fallback_local_tts or not self.fallback_local_tts.available:
+            raise RuntimeError("Edge-TTS failed and no local fallback TTS is available")
+        pcm_local = await asyncio.to_thread(self.fallback_local_tts.synthesize_segment_pcm_sync, text)
+        if not pcm_local:
+            return b""
+        if self.fallback_local_tts.sample_rate == self.sample_rate:
+            return pcm_local
+        return await asyncio.to_thread(
+            resample_pcm16_mono,
+            pcm_local,
+            self.fallback_local_tts.sample_rate,
+            self.sample_rate,
+        )
+
+    async def synthesize_segment_pcm(self, text: str) -> tuple[bytes, str]:
+        """Return (24kHz mono s16le PCM, engine_used) with instant 4-hour circuit breaker fallback."""
+        if not text or not text.strip():
+            return b"", "empty"
+
+        if self.is_blocked():
+            return await self._fallback_pcm_24k(text), "matcha-fallback"
+
+        try:
+            pcm = await self._fetch_edge_pcm_24k(text)
+            if not pcm:
+                raise RuntimeError("Edge-TTS decoded to empty PCM")
+            if self._was_tripped:
+                LOG.info("Edge-TTS probe succeeded after cooldown; circuit breaker CLOSED")
+                self._was_tripped = False
+            return pcm, "edge-tts"
+        except Exception as exc:
+            self._trip(f"{type(exc).__name__}: {exc}")
+            if self.fallback_local_tts and self.fallback_local_tts.available:
+                return await self._fallback_pcm_24k(text), "matcha-fallback"
+            raise
 
 
 class UpstreamClients:
@@ -484,13 +766,30 @@ class WyomingBridgeServer:
         cfg: BridgeConfig,
         clients: UpstreamClients | None = None,
         local_tts: LocalMatchaTts | None = None,
+        edge_tts: EdgeTtsWithCircuitBreaker | None = None,
     ) -> None:
         self.cfg = cfg
         self.clients = clients or UpstreamClients(cfg)
         self.local_tts = local_tts if local_tts is not None else LocalMatchaTts(cfg)
+        self.edge_tts = (
+            edge_tts
+            if edge_tts is not None
+            else EdgeTtsWithCircuitBreaker(cfg, fallback_local_tts=self.local_tts)
+        )
 
     def _has_local_tts(self) -> bool:
         return bool(self.local_tts and self.local_tts.available)
+
+    def _has_edge_tts(self) -> bool:
+        return bool(self.edge_tts and self.edge_tts.available)
+
+    def _is_edge_voice(self, voice_name: str | None) -> bool:
+        if not self._has_edge_tts():
+            return False
+        chosen = (voice_name or "").strip()
+        if not chosen:
+            return not bool(self.cfg.tts_base_url) and self.cfg.tts_default_voice == self.edge_tts.voice_name
+        return chosen == self.edge_tts.voice_name
 
     def _is_local_voice(self, voice_name: str | None) -> bool:
         if not self._has_local_tts():
@@ -531,7 +830,27 @@ class WyomingBridgeServer:
 
         tts_programs: list[dict[str, Any]] = []
         tts_voices: list[dict[str, Any]] = []
-        if self._has_local_tts():
+        seen_voices: set[str] = set()
+        if self._has_edge_tts():
+            seen_voices.add(self.edge_tts.voice_name)
+            tts_voices.append(
+                {
+                    "name": self.edge_tts.voice_name,
+                    "description": (
+                        f"Microsoft Edge-TTS ({self.edge_tts.ms_voice}) with 4h circuit-breaker fallback to local Matcha"
+                    ),
+                    "attribution": {
+                        "name": "Aiursoft",
+                        "url": self.cfg.tts_attribution_url,
+                    },
+                    "installed": True,
+                    "version": "1.0.0",
+                    "languages": list(DEFAULT_LANGUAGES),
+                    "speakers": [],
+                }
+            )
+        if self._has_local_tts() and self.local_tts.voice_name not in seen_voices:
+            seen_voices.add(self.local_tts.voice_name)
             tts_voices.append(
                 {
                     "name": self.local_tts.voice_name,
@@ -549,8 +868,9 @@ class WyomingBridgeServer:
         if self.cfg.tts_base_url:
             voice_names = await asyncio.to_thread(self.clients.list_tts_voices_sync)
             for vname in voice_names:
-                if self._has_local_tts() and vname == self.local_tts.voice_name:
+                if vname in seen_voices:
                     continue
+                seen_voices.add(vname)
                 tts_voices.append(
                     {
                         "name": vname,
@@ -569,13 +889,13 @@ class WyomingBridgeServer:
             tts_programs.append(
                 {
                     "name": "aiursoft-reportertts",
-                    "description": "Aiursoft TTS (Local Matcha + ReporterTTS)",
+                    "description": "Aiursoft TTS (Edge-TTS + Local Matcha + ReporterTTS)",
                     "attribution": {
                         "name": "Aiursoft",
                         "url": self.cfg.tts_attribution_url,
                     },
                     "installed": True,
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "voices": tts_voices,
                 }
             )
@@ -683,8 +1003,9 @@ class WyomingBridgeServer:
                         if self.cfg.tts_clean_markdown
                         else raw_text
                     )
-                    use_local = self._is_local_voice(voice_name)
-                    if not spoken_text or (not use_local and not self.cfg.tts_base_url):
+                    use_edge = self._is_edge_voice(voice_name)
+                    use_local = (not use_edge) and self._is_local_voice(voice_name)
+                    if not spoken_text or (not use_edge and not use_local and not self.cfg.tts_base_url):
                         await write_wyoming_event(
                             writer, WyomingEvent(type="audio-start", data={"rate": 22050, "width": 2, "channels": 1})
                         )
@@ -693,7 +1014,39 @@ class WyomingBridgeServer:
 
                     t0 = time.monotonic()
                     try:
-                        if use_local:
+                        if use_edge:
+                            fmt = {"rate": self.edge_tts.sample_rate, "width": 2, "channels": 1}
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-start", data=fmt))
+                            segments = split_sentences_for_streaming(spoken_text)
+                            total_bytes = 0
+                            first_chunk_elapsed: float | None = None
+                            engines_used: list[str] = []
+                            for seg in segments:
+                                seg_pcm, engine_used = await self.edge_tts.synthesize_segment_pcm(seg)
+                                engines_used.append(engine_used)
+                                if not seg_pcm:
+                                    continue
+                                if first_chunk_elapsed is None:
+                                    first_chunk_elapsed = time.monotonic() - t0
+                                total_bytes += len(seg_pcm)
+                                for offset in range(0, len(seg_pcm), AUDIO_CHUNK_BYTES):
+                                    chunk = seg_pcm[offset : offset + AUDIO_CHUNK_BYTES]
+                                    await write_wyoming_event(
+                                        writer, WyomingEvent(type="audio-chunk", data=fmt, payload=chunk)
+                                    )
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-stop", data={}))
+                            LOG.info(
+                                "Edge/CB TTS %.2fs (first=%.2fs, voice=%s, engines=%s, %d chars, %d segs -> %d Hz 1ch %d bytes)",
+                                time.monotonic() - t0,
+                                first_chunk_elapsed or 0.0,
+                                self.edge_tts.voice_name,
+                                ",".join(sorted(set(engines_used))),
+                                len(spoken_text),
+                                len(segments),
+                                self.edge_tts.sample_rate,
+                                total_bytes,
+                            )
+                        elif use_local:
                             fmt = {"rate": self.local_tts.sample_rate, "width": 2, "channels": 1}
                             await write_wyoming_event(writer, WyomingEvent(type="audio-start", data=fmt))
                             segments = split_sentences_for_streaming(spoken_text)
@@ -784,8 +1137,10 @@ async def run_healthcheck(host: str, port: int) -> int:
 
 
 async def serve(cfg: BridgeConfig) -> None:
-    if not cfg.stt_base_url and not cfg.tts_base_url and not cfg.local_tts_model_dir:
-        raise RuntimeError("At least one of STT_BASE_URL, TTS_BASE_URL, or LOCAL_TTS_MODEL_DIR must be configured")
+    if not cfg.stt_base_url and not cfg.tts_base_url and not cfg.local_tts_model_dir and not cfg.edge_tts_enabled:
+        raise RuntimeError(
+            "At least one of STT_BASE_URL, TTS_BASE_URL, LOCAL_TTS_MODEL_DIR, or EDGE_TTS_ENABLED must be configured"
+        )
 
     bridge = WyomingBridgeServer(cfg)
     server = await asyncio.start_server(bridge.handle_client, host=cfg.host, port=cfg.port)
@@ -798,11 +1153,12 @@ async def serve(cfg: BridgeConfig) -> None:
             pass
 
     LOG.info(
-        "WyomingBridge listening on %s:%d (STT=%s, TTS=%s, LocalTTS=%s)",
+        "WyomingBridge listening on %s:%d (STT=%s, TTS=%s, EdgeTTS=%s, LocalTTS=%s)",
         cfg.host,
         cfg.port,
         cfg.stt_base_url or "disabled",
         cfg.tts_base_url or "disabled",
+        bridge.edge_tts.voice_name if bridge._has_edge_tts() else "disabled",
         bridge.local_tts.voice_name if bridge._has_local_tts() else "disabled",
     )
     async with server:
