@@ -12,12 +12,14 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 import wave
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -90,6 +92,52 @@ def clean_text_for_tts(text: str, max_chars: int = 800) -> str:
     if max_chars > 0 and len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip("，。；,; ") + "。"
     return cleaned
+
+
+_MATCHA_WORD_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bwi-?fi\b", re.IGNORECASE), "无线网"),
+    (re.compile(r"\bpir\b", re.IGNORECASE), "红外"),
+    (re.compile(r"\bcici\b", re.IGNORECASE), "西西"),
+    (re.compile(r"\banduin\b", re.IGNORECASE), "安度因"),
+    (re.compile(r"\bhome\s+assistant\b", re.IGNORECASE), "家庭助手"),
+    (re.compile(r"\busb-?c\b", re.IGNORECASE), "Type C"),
+    (re.compile(r"\bcpu\b", re.IGNORECASE), "处理器"),
+    (re.compile(r"\bgpu\b", re.IGNORECASE), "显卡"),
+    (re.compile(r"°\s*C\b", re.IGNORECASE), "摄氏度"),
+    (re.compile(r"°\s*F\b", re.IGNORECASE), "华氏度"),
+]
+
+
+def normalize_text_for_matcha(text: str) -> str:
+    """Replace common OOV acronyms/names so Matcha-Icefall zh-en reads cleanly without skipping words."""
+    out = text
+    for pattern, repl in _MATCHA_WORD_REPLACEMENTS:
+        out = pattern.sub(repl, out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def split_sentences_for_streaming(text: str, max_segment_chars: int = 80) -> list[str]:
+    """Split text on natural punctuation boundaries for low-latency sentence streaming."""
+    if not text or not text.strip():
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[。！？!?；;\n])", text) if p and p.strip()]
+    segments: list[str] = []
+    for part in parts:
+        if len(part) <= max_segment_chars:
+            segments.append(part)
+        else:
+            subparts = [s.strip() for s in re.split(r"(?<=[，,])", part) if s and s.strip()]
+            buf = ""
+            for s in subparts:
+                if buf and len(buf) + len(s) > max_segment_chars:
+                    segments.append(buf)
+                    buf = s
+                else:
+                    buf += s
+            if buf:
+                segments.append(buf)
+    return segments
 
 
 def pcm_to_wav_bytes(pcm: bytes, rate: int, width: int, channels: int) -> bytes:
@@ -218,6 +266,12 @@ class BridgeConfig:
     tts_max_chars: int = 800
     tts_attribution_url: str = "https://tts.aiursoft.com"
 
+    local_tts_model_dir: str = ""
+    local_tts_vocoder: str = ""
+    local_tts_voice_name: str = "matcha-zh-en"
+    local_tts_threads: int = 4
+    local_tts_speed: float = 1.08
+
     @classmethod
     def from_env(cls) -> "BridgeConfig":
         return cls(
@@ -240,7 +294,87 @@ class BridgeConfig:
             tts_clean_markdown=env_bool("TTS_CLEAN_MARKDOWN", True),
             tts_max_chars=env_int("TTS_MAX_CHARS", 800, minimum=1),
             tts_attribution_url=os.environ.get("TTS_ATTRIBUTION_URL", "https://tts.aiursoft.com").strip(),
+            local_tts_model_dir=os.environ.get("LOCAL_TTS_MODEL_DIR", "").strip(),
+            local_tts_vocoder=os.environ.get("LOCAL_TTS_VOCODER", "").strip(),
+            local_tts_voice_name=os.environ.get("LOCAL_TTS_VOICE_NAME", "matcha-zh-en").strip() or "matcha-zh-en",
+            local_tts_threads=env_int("LOCAL_TTS_THREADS", 4, minimum=1),
+            local_tts_speed=env_float("LOCAL_TTS_SPEED", 1.08, minimum=0.5),
         )
+
+
+class LocalMatchaTts:
+    """In-process 0-VRAM sherpa-onnx Matcha-Icefall zh-en TTS engine."""
+
+    def __init__(self, cfg: BridgeConfig) -> None:
+        self.cfg = cfg
+        self.voice_name = cfg.local_tts_voice_name
+        self.sample_rate = 16000
+        self._lock = threading.Lock()
+        self._tts: Any = None
+        self._np: Any = None
+        self.available = False
+        self._load()
+
+    def _load(self) -> None:
+        if not self.cfg.local_tts_model_dir or not self.cfg.local_tts_vocoder:
+            return
+        model_dir = Path(self.cfg.local_tts_model_dir)
+        vocoder = Path(self.cfg.local_tts_vocoder)
+        if not model_dir.is_dir() or not vocoder.is_file():
+            LOG.warning("Local Matcha TTS files missing (%s, %s); skipping local TTS", model_dir, vocoder)
+            return
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+            import sherpa_onnx  # type: ignore[import-not-found]
+        except ImportError as exc:
+            LOG.warning("Local Matcha TTS dependencies unavailable (%s); skipping local TTS", exc)
+            return
+
+        t0 = time.monotonic()
+        tts_cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
+                    acoustic_model=str(model_dir / "model-steps-3.onnx"),
+                    vocoder=str(vocoder),
+                    lexicon=str(model_dir / "lexicon.txt"),
+                    tokens=str(model_dir / "tokens.txt"),
+                    data_dir=str(model_dir / "espeak-ng-data"),
+                    dict_dir=str(model_dir / "dict"),
+                ),
+                provider="cpu",
+                num_threads=self.cfg.local_tts_threads,
+                debug=False,
+            ),
+            rule_fsts=f"{model_dir}/phone-zh.fst,{model_dir}/date-zh.fst,{model_dir}/number-zh.fst",
+            max_num_sentences=1,
+        )
+        self._tts = sherpa_onnx.OfflineTts(tts_cfg)
+        self._np = np
+        self.sample_rate = int(self._tts.sample_rate)
+        # Warm up ONNX runtime so first user utterance is instant
+        _ = self._tts.generate("我在。", sid=0, speed=self.cfg.local_tts_speed)
+        self.available = True
+        LOG.info(
+            "Local Matcha TTS ready in %.2fs (voice=%s, sr=%dHz, threads=%d)",
+            time.monotonic() - t0,
+            self.voice_name,
+            self.sample_rate,
+            self.cfg.local_tts_threads,
+        )
+
+    def synthesize_segment_pcm_sync(self, text: str) -> bytes:
+        if not self.available or self._tts is None or self._np is None:
+            raise RuntimeError("Local Matcha TTS is not initialized")
+        normalized = normalize_text_for_matcha(text)
+        if not normalized:
+            return b""
+        with self._lock:
+            audio = self._tts.generate(normalized, sid=0, speed=self.cfg.local_tts_speed)
+        samples = audio.samples
+        if not samples:
+            return b""
+        arr = self._np.clip(self._np.array(samples, dtype=self._np.float32), -1.0, 1.0)
+        return (arr * 32767.0).astype(self._np.int16).tobytes()
 
 
 class UpstreamClients:
@@ -345,9 +479,26 @@ class UpstreamClients:
 
 
 class WyomingBridgeServer:
-    def __init__(self, cfg: BridgeConfig, clients: UpstreamClients | None = None) -> None:
+    def __init__(
+        self,
+        cfg: BridgeConfig,
+        clients: UpstreamClients | None = None,
+        local_tts: LocalMatchaTts | None = None,
+    ) -> None:
         self.cfg = cfg
         self.clients = clients or UpstreamClients(cfg)
+        self.local_tts = local_tts if local_tts is not None else LocalMatchaTts(cfg)
+
+    def _has_local_tts(self) -> bool:
+        return bool(self.local_tts and self.local_tts.available)
+
+    def _is_local_voice(self, voice_name: str | None) -> bool:
+        if not self._has_local_tts():
+            return False
+        chosen = (voice_name or "").strip()
+        if not chosen:
+            return not bool(self.cfg.tts_base_url) or self.cfg.tts_default_voice == self.local_tts.voice_name
+        return chosen == self.local_tts.voice_name
 
     async def build_info_event(self) -> WyomingEvent:
         asr_programs: list[dict[str, Any]] = []
@@ -379,12 +530,12 @@ class WyomingBridgeServer:
             )
 
         tts_programs: list[dict[str, Any]] = []
-        if self.cfg.tts_base_url:
-            voice_names = await asyncio.to_thread(self.clients.list_tts_voices_sync)
-            tts_voices = [
+        tts_voices: list[dict[str, Any]] = []
+        if self._has_local_tts():
+            tts_voices.append(
                 {
-                    "name": vname,
-                    "description": f"ReporterTTS voice: {vname}",
+                    "name": self.local_tts.voice_name,
+                    "description": "Local Matcha-Icefall zh-en (Ultra-fast 0-VRAM CPU)",
                     "attribution": {
                         "name": "Aiursoft",
                         "url": self.cfg.tts_attribution_url,
@@ -394,18 +545,37 @@ class WyomingBridgeServer:
                     "languages": list(DEFAULT_LANGUAGES),
                     "speakers": [],
                 }
-                for vname in voice_names
-            ]
+            )
+        if self.cfg.tts_base_url:
+            voice_names = await asyncio.to_thread(self.clients.list_tts_voices_sync)
+            for vname in voice_names:
+                if self._has_local_tts() and vname == self.local_tts.voice_name:
+                    continue
+                tts_voices.append(
+                    {
+                        "name": vname,
+                        "description": f"ReporterTTS voice: {vname}",
+                        "attribution": {
+                            "name": "Aiursoft",
+                            "url": self.cfg.tts_attribution_url,
+                        },
+                        "installed": True,
+                        "version": "1.0.0",
+                        "languages": list(DEFAULT_LANGUAGES),
+                        "speakers": [],
+                    }
+                )
+        if tts_voices:
             tts_programs.append(
                 {
                     "name": "aiursoft-reportertts",
-                    "description": "Aiursoft ReporterTTS (IndexTTS)",
+                    "description": "Aiursoft TTS (Local Matcha + ReporterTTS)",
                     "attribution": {
                         "name": "Aiursoft",
                         "url": self.cfg.tts_attribution_url,
                     },
                     "installed": True,
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                     "voices": tts_voices,
                 }
             )
@@ -513,7 +683,8 @@ class WyomingBridgeServer:
                         if self.cfg.tts_clean_markdown
                         else raw_text
                     )
-                    if not spoken_text or not self.cfg.tts_base_url:
+                    use_local = self._is_local_voice(voice_name)
+                    if not spoken_text or (not use_local and not self.cfg.tts_base_url):
                         await write_wyoming_event(
                             writer, WyomingEvent(type="audio-start", data={"rate": 22050, "width": 2, "channels": 1})
                         )
@@ -522,27 +693,57 @@ class WyomingBridgeServer:
 
                     t0 = time.monotonic()
                     try:
-                        wav_bytes = await asyncio.to_thread(
-                            self.clients.synthesize_wav_sync, spoken_text, voice_name
-                        )
-                        rate, width, channels, pcm = wav_bytes_to_pcm(wav_bytes)
-                        LOG.info(
-                            "TTS %.2fs (voice=%s, %d chars -> %d Hz %dch %d bytes)",
-                            time.monotonic() - t0,
-                            voice_name or self.cfg.tts_default_voice,
-                            len(spoken_text),
-                            rate,
-                            channels,
-                            len(pcm),
-                        )
-                        fmt = {"rate": rate, "width": width, "channels": channels}
-                        await write_wyoming_event(writer, WyomingEvent(type="audio-start", data=fmt))
-                        for offset in range(0, len(pcm), AUDIO_CHUNK_BYTES):
-                            chunk = pcm[offset : offset + AUDIO_CHUNK_BYTES]
-                            await write_wyoming_event(
-                                writer, WyomingEvent(type="audio-chunk", data=fmt, payload=chunk)
+                        if use_local:
+                            fmt = {"rate": self.local_tts.sample_rate, "width": 2, "channels": 1}
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-start", data=fmt))
+                            segments = split_sentences_for_streaming(spoken_text)
+                            total_bytes = 0
+                            first_chunk_elapsed: float | None = None
+                            for seg in segments:
+                                seg_pcm = await asyncio.to_thread(self.local_tts.synthesize_segment_pcm_sync, seg)
+                                if not seg_pcm:
+                                    continue
+                                if first_chunk_elapsed is None:
+                                    first_chunk_elapsed = time.monotonic() - t0
+                                total_bytes += len(seg_pcm)
+                                for offset in range(0, len(seg_pcm), AUDIO_CHUNK_BYTES):
+                                    chunk = seg_pcm[offset : offset + AUDIO_CHUNK_BYTES]
+                                    await write_wyoming_event(
+                                        writer, WyomingEvent(type="audio-chunk", data=fmt, payload=chunk)
+                                    )
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-stop", data={}))
+                            LOG.info(
+                                "Local TTS %.2fs (first=%.2fs, voice=%s, %d chars, %d segs -> %d Hz 1ch %d bytes)",
+                                time.monotonic() - t0,
+                                first_chunk_elapsed or 0.0,
+                                self.local_tts.voice_name,
+                                len(spoken_text),
+                                len(segments),
+                                self.local_tts.sample_rate,
+                                total_bytes,
                             )
-                        await write_wyoming_event(writer, WyomingEvent(type="audio-stop", data={}))
+                        else:
+                            wav_bytes = await asyncio.to_thread(
+                                self.clients.synthesize_wav_sync, spoken_text, voice_name
+                            )
+                            rate, width, channels, pcm = wav_bytes_to_pcm(wav_bytes)
+                            LOG.info(
+                                "TTS %.2fs (voice=%s, %d chars -> %d Hz %dch %d bytes)",
+                                time.monotonic() - t0,
+                                voice_name or self.cfg.tts_default_voice,
+                                len(spoken_text),
+                                rate,
+                                channels,
+                                len(pcm),
+                            )
+                            fmt = {"rate": rate, "width": width, "channels": channels}
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-start", data=fmt))
+                            for offset in range(0, len(pcm), AUDIO_CHUNK_BYTES):
+                                chunk = pcm[offset : offset + AUDIO_CHUNK_BYTES]
+                                await write_wyoming_event(
+                                    writer, WyomingEvent(type="audio-chunk", data=fmt, payload=chunk)
+                                )
+                            await write_wyoming_event(writer, WyomingEvent(type="audio-stop", data={}))
                     except Exception as exc:
                         LOG.error("TTS upstream failed after %.2fs: %s", time.monotonic() - t0, exc)
                         await write_wyoming_event(
@@ -583,8 +784,8 @@ async def run_healthcheck(host: str, port: int) -> int:
 
 
 async def serve(cfg: BridgeConfig) -> None:
-    if not cfg.stt_base_url and not cfg.tts_base_url:
-        raise RuntimeError("At least one of STT_BASE_URL or TTS_BASE_URL must be configured")
+    if not cfg.stt_base_url and not cfg.tts_base_url and not cfg.local_tts_model_dir:
+        raise RuntimeError("At least one of STT_BASE_URL, TTS_BASE_URL, or LOCAL_TTS_MODEL_DIR must be configured")
 
     bridge = WyomingBridgeServer(cfg)
     server = await asyncio.start_server(bridge.handle_client, host=cfg.host, port=cfg.port)
@@ -597,11 +798,12 @@ async def serve(cfg: BridgeConfig) -> None:
             pass
 
     LOG.info(
-        "WyomingBridge listening on %s:%d (STT=%s, TTS=%s)",
+        "WyomingBridge listening on %s:%d (STT=%s, TTS=%s, LocalTTS=%s)",
         cfg.host,
         cfg.port,
         cfg.stt_base_url or "disabled",
         cfg.tts_base_url or "disabled",
+        bridge.local_tts.voice_name if bridge._has_local_tts() else "disabled",
     )
     async with server:
         await stop_event.wait()
