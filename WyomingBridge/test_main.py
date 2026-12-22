@@ -349,5 +349,165 @@ class WyomingBridgeLocalMatchaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.state.tts_requests), 0)
 
 
+class WyomingBridgeEdgeCircuitBreakerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_normalize_camel_case_and_acronyms_for_matcha(self) -> None:
+        raw = "ProArt上的Docker和GitHub PR已经通过OTA更新，SSH和API正常。"
+        norm = wb.normalize_text_for_matcha(raw)
+        self.assertIn("Pro Art", norm)
+        self.assertIn("Git Hub", norm)
+        self.assertIn("P R", norm)
+        self.assertIn("O T A", norm)
+        self.assertIn("S S H", norm)
+        self.assertIn("A P I", norm)
+
+    async def test_edge_tts_success_then_failure_blacklists_for_4h_then_recovers(self) -> None:
+        now = [1000.0]
+        edge_calls: list[str] = []
+        should_fail = [False]
+
+        async def fake_edge_fetcher(text: str) -> bytes:
+            edge_calls.append(text)
+            if should_fail[0]:
+                raise TimeoutError("simulated Microsoft Edge-TTS timeout")
+            return b"\x11\x22" * 1200  # 2400 bytes at 24kHz
+
+        fake_local = _FakeLocalMatchaTts()
+        cfg = wb.BridgeConfig(
+            edge_tts_enabled=True,
+            edge_tts_voice_name="edge-xiaoyi",
+            edge_tts_ms_voice="zh-CN-XiaoyiNeural",
+            edge_tts_cooldown_seconds=14400.0,  # 4 hours
+            local_tts_voice_name="matcha-zh-en",
+        )
+        edge = wb.EdgeTtsWithCircuitBreaker(
+            cfg,
+            fallback_local_tts=fake_local,  # type: ignore[arg-type]
+            clock=lambda: now[0],
+            edge_pcm_fetcher=fake_edge_fetcher,
+        )
+        self.assertTrue(edge.available)
+        self.assertFalse(edge.is_blocked())
+
+        # 1. Healthy Edge-TTS call
+        pcm1, eng1 = await edge.synthesize_segment_pcm("ProArt 一切正常。")
+        self.assertEqual(eng1, "edge-tts")
+        self.assertEqual(pcm1, b"\x11\x22" * 1200)
+        self.assertEqual(len(edge_calls), 1)
+        self.assertEqual(len(fake_local.calls), 0)
+
+        # 2. Edge-TTS fails/times out -> trips 4h circuit breaker AND seamlessly falls back to Matcha on SAME sentence!
+        should_fail[0] = True
+        pcm2, eng2 = await edge.synthesize_segment_pcm("第二句触发熔断。")
+        self.assertEqual(eng2, "matcha-fallback")
+        self.assertTrue(edge.is_blocked())
+        self.assertAlmostEqual(edge.remaining_cooldown_seconds(), 14400.0, places=1)
+        self.assertEqual(edge.trip_count, 1)
+        self.assertEqual(len(edge_calls), 2)
+        self.assertEqual(fake_local.calls, ["第二句触发熔断。"])
+        # Matcha 16kHz (800 samples = 1600 bytes) resampled to 24kHz (~1200 samples = 2400 bytes)
+        self.assertGreater(len(pcm2), 2000)
+
+        # 3. 2 hours later (still within 4h blacklist): MUST NOT call Edge-TTS at all, straight to Matcha!
+        now[0] += 7200.0
+        should_fail[0] = False  # Even if Microsoft came back, we honor the 4h blacklist!
+        pcm3, eng3 = await edge.synthesize_segment_pcm("两小时内继续走本地。")
+        self.assertEqual(eng3, "matcha-fallback")
+        self.assertEqual(len(edge_calls), 2)  # zero network calls during 4h cooldown
+        self.assertEqual(len(fake_local.calls), 2)
+        self.assertGreater(len(pcm3), 2000)
+
+        # 4. 4 hours + 1 second after trip: cooldown expires -> automatically probes Edge-TTS and recovers!
+        now[0] += 7201.0
+        self.assertFalse(edge.is_blocked())
+        pcm4, eng4 = await edge.synthesize_segment_pcm("四小时后恢复微软晓伊。")
+        self.assertEqual(eng4, "edge-tts")
+        self.assertEqual(pcm4, b"\x11\x22" * 1200)
+        self.assertEqual(len(edge_calls), 3)
+        self.assertFalse(edge.is_blocked())
+
+    async def test_edge_tts_slow_hang_trips_total_timeout_and_falls_back(self) -> None:
+        now = [500.0]
+
+        async def slow_fetcher(text: str) -> bytes:
+            await asyncio.sleep(5.0)
+            return b"\x00\x00" * 100
+
+        fake_local = _FakeLocalMatchaTts()
+        cfg = wb.BridgeConfig(
+            edge_tts_enabled=True,
+            edge_tts_total_timeout_seconds=0.1,
+            edge_tts_cooldown_seconds=14400.0,
+        )
+        edge = wb.EdgeTtsWithCircuitBreaker(
+            cfg,
+            fallback_local_tts=fake_local,  # type: ignore[arg-type]
+            clock=lambda: now[0],
+            edge_pcm_fetcher=slow_fetcher,
+        )
+        pcm, eng = await edge.synthesize_segment_pcm("超时测试。")
+        self.assertEqual(eng, "matcha-fallback")
+        self.assertTrue(edge.is_blocked())
+        self.assertEqual(edge.trip_count, 1)
+        self.assertGreater(len(pcm), 2000)
+
+    async def test_wyoming_protocol_edge_voice_describe_and_stream(self) -> None:
+        async def fake_edge_fetcher(text: str) -> bytes:
+            return b"\x33\x44" * 600
+
+        fake_local = _FakeLocalMatchaTts()
+        cfg = wb.BridgeConfig(
+            host="127.0.0.1",
+            port=0,
+            edge_tts_enabled=True,
+            edge_tts_voice_name="edge-xiaoyi",
+            local_tts_voice_name="matcha-zh-en",
+        )
+        edge = wb.EdgeTtsWithCircuitBreaker(
+            cfg,
+            fallback_local_tts=fake_local,  # type: ignore[arg-type]
+            edge_pcm_fetcher=fake_edge_fetcher,
+        )
+        bridge = wb.WyomingBridgeServer(cfg, local_tts=fake_local, edge_tts=edge)  # type: ignore[arg-type]
+        server = await asyncio.start_server(bridge.handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                await wb.write_wyoming_event(writer, wb.WyomingEvent(type="describe"))
+                info = await wb.read_wyoming_event(reader)
+                assert info is not None
+                voices = [v["name"] for v in info.data["tts"][0]["voices"]]
+                self.assertEqual(voices, ["edge-xiaoyi", "matcha-zh-en"])
+
+                await wb.write_wyoming_event(
+                    writer,
+                    wb.WyomingEvent(
+                        type="synthesize",
+                        data={"text": "ProArt 正常。Docker 正常。", "voice": {"name": "edge-xiaoyi"}},
+                    ),
+                )
+                start = await wb.read_wyoming_event(reader)
+                assert start is not None
+                self.assertEqual(start.type, "audio-start")
+                self.assertEqual(start.data["rate"], 24000)
+
+                received = bytearray()
+                while True:
+                    ev = await wb.read_wyoming_event(reader)
+                    assert ev is not None
+                    if ev.type == "audio-chunk":
+                        assert ev.payload is not None
+                        received.extend(ev.payload)
+                    elif ev.type == "audio-stop":
+                        break
+                self.assertEqual(bytes(received), b"\x33\x44" * 1200)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+
 if __name__ == "__main__":
     unittest.main()
