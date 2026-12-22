@@ -111,6 +111,20 @@ class WyomingBridgeHelpersTest(unittest.TestCase):
         self.assertEqual((rate, width, channels), (16000, 2, 1))
         self.assertEqual(decoded, pcm)
 
+    def test_normalize_text_for_matcha(self) -> None:
+        raw = "你好 Anduin，我是 Cici！PIR 传感器和 Wi-Fi 正常，室温 24°C。"
+        norm = wb.normalize_text_for_matcha(raw)
+        self.assertIn("安度因", norm)
+        self.assertIn("西西", norm)
+        self.assertIn("红外", norm)
+        self.assertIn("无线网", norm)
+        self.assertIn("24摄氏度", norm)
+
+    def test_split_sentences_for_streaming(self) -> None:
+        text = "第一句结束了。第二句在这里！第三句呢？最后一句"
+        segs = wb.split_sentences_for_streaming(text, max_segment_chars=20)
+        self.assertEqual(segs, ["第一句结束了。", "第二句在这里！", "第三句呢？", "最后一句"])
+
 
 class WyomingBridgeProtocolTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -251,6 +265,88 @@ class WyomingBridgeProtocolTest(unittest.IsolatedAsyncioTestCase):
             await writer.wait_closed()
 
         self.assertEqual(len(self.state.stt_requests), 0)
+
+
+class _FakeLocalMatchaTts:
+    def __init__(self) -> None:
+        self.available = True
+        self.voice_name = "matcha-zh-en"
+        self.sample_rate = 16000
+        self.calls: list[str] = []
+
+    def synthesize_segment_pcm_sync(self, text: str) -> bytes:
+        self.calls.append(text)
+        return b"\x05\x06" * 800
+
+
+class WyomingBridgeLocalMatchaTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.state = _MockUpstreamState()
+        self.httpd, self.upstream_url = _start_mock_http_server(self.state)
+        self.fake_local = _FakeLocalMatchaTts()
+        self.cfg = wb.BridgeConfig(
+            host="127.0.0.1",
+            port=0,
+            stt_base_url=self.upstream_url,
+            tts_base_url=self.upstream_url,
+            tts_default_voice="cici",
+            local_tts_voice_name="matcha-zh-en",
+        )
+        self.bridge = wb.WyomingBridgeServer(self.cfg, local_tts=self.fake_local)  # type: ignore[arg-type]
+        self.server = await asyncio.start_server(self.bridge.handle_client, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    async def test_describe_lists_local_matcha_and_upstream_voices(self) -> None:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            await wb.write_wyoming_event(writer, wb.WyomingEvent(type="describe"))
+            info = await wb.read_wyoming_event(reader)
+            assert info is not None
+            voice_names = [v["name"] for v in info.data["tts"][0]["voices"]]
+            self.assertEqual(voice_names, ["matcha-zh-en", "cici", "reporter"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_local_matcha_streams_sentences_without_calling_upstream(self) -> None:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            await wb.write_wyoming_event(
+                writer,
+                wb.WyomingEvent(
+                    type="synthesize",
+                    data={"text": "书房窗帘已拉上。室温24°C。", "voice": {"name": "matcha-zh-en"}},
+                ),
+            )
+            start = await wb.read_wyoming_event(reader)
+            assert start is not None
+            self.assertEqual(start.type, "audio-start")
+            self.assertEqual(start.data["rate"], 16000)
+
+            received = bytearray()
+            while True:
+                ev = await wb.read_wyoming_event(reader)
+                assert ev is not None
+                if ev.type == "audio-chunk":
+                    assert ev.payload is not None
+                    received.extend(ev.payload)
+                elif ev.type == "audio-stop":
+                    break
+                else:
+                    self.fail(f"Unexpected event: {ev.type}")
+            self.assertEqual(bytes(received), b"\x05\x06" * 1600)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        self.assertEqual(self.fake_local.calls, ["书房窗帘已拉上。", "室温24°C。"])
+        self.assertEqual(len(self.state.tts_requests), 0)
 
 
 if __name__ == "__main__":
