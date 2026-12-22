@@ -236,6 +236,7 @@ class GatewayConfig:
     llm_timeout_seconds: float = 120.0
     enable_streaming_tts: bool = True
     stream_sentence_pause_ms: int = 120
+    stream_trailing_silence_ms: int = 700
     stream_keepalive_seconds: float = 1.5
 
     vad_aggressiveness: int = 2
@@ -279,6 +280,7 @@ class GatewayConfig:
             llm_timeout_seconds=env_float("LLM_TIMEOUT_SECONDS", 120.0, 5.0),
             enable_streaming_tts=env_bool("ENABLE_STREAMING_TTS", True),
             stream_sentence_pause_ms=env_int("STREAM_SENTENCE_PAUSE_MS", 120, 0),
+            stream_trailing_silence_ms=env_int("STREAM_TRAILING_SILENCE_MS", 700, 0),
             stream_keepalive_seconds=env_float("STREAM_KEEPALIVE_SECONDS", 1.5, 0.2),
             vad_aggressiveness=min(3, env_int("VAD_AGGRESSIVENESS", 2, 0)),
             vad_min_speech_ms=env_int("VAD_MIN_SPEECH_MS", 240, 30),
@@ -529,6 +531,9 @@ class PipelineClients:
 
     async def synthesize_flac(self, text: str, voice: str | None = None) -> bytes:
         rate, width, channels, pcm = await self.synthesize_pcm(text, voice=voice)
+        if pcm and self.cfg.stream_trailing_silence_ms > 0:
+            pad_bytes = rate * width * channels * self.cfg.stream_trailing_silence_ms // 1000
+            pcm = pcm + (b"\x00" * pad_bytes)
         return await pcm_to_flac_48k_bytes(pcm, rate=rate, width=width, channels=channels)
 
 
@@ -990,6 +995,8 @@ class CiciBoxGateway:
             # Wait for LLM producer to surface any exception cleanly
             await producer_task
             if encoder is not None:
+                if self.cfg.stream_trailing_silence_ms > 0:
+                    await encoder.write_silence_ms(self.cfg.stream_trailing_silence_ms)
                 await encoder.finish()
 
             if not announced:
@@ -1213,6 +1220,8 @@ class CiciBoxGateway:
                                 await asyncio.sleep(float(payload["delay_ms"]) / 1000.0)
                     finally:
                         if enc is not None:
+                            if self.cfg.stream_trailing_silence_ms > 0:
+                                await enc.write_silence_ms(self.cfg.stream_trailing_silence_ms)
                             await enc.finish()
                         else:
                             await live_stream.finish()

@@ -136,6 +136,7 @@ class CiciBoxGatewayTest(unittest.IsolatedAsyncioTestCase):
             public_http_base_url="http://127.0.0.1:10401",
             enable_streaming_tts=True,
             stream_sentence_pause_ms=60,
+            stream_trailing_silence_ms=700,
             vad_min_speech_ms=150,
             vad_silence_timeout_ms=300,
         )
@@ -175,6 +176,29 @@ class CiciBoxGatewayTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertIsNone(gateway._active_turn)
         self.assertEqual(len(fake_pipe.tts_calls), 3)
+
+    async def test_trailing_silence_pads_final_flac_duration(self) -> None:
+        pcm = _make_speech_like(500)
+        flac_short = await gw.pcm_to_flac_48k_bytes(pcm, rate=16000, width=2, channels=1)
+        flac_padded = await gw.pcm_to_flac_48k_bytes(pcm + _make_silence(700), rate=16000, width=2, channels=1)
+        self.assertTrue(flac_short.startswith(b"fLaC"))
+        self.assertTrue(flac_padded.startswith(b"fLaC"))
+        self.assertGreater(len(flac_padded), len(flac_short))
+
+        async def _decode_48k_pcm_len(flac_bytes: bytes) -> int:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "flac", "-i", "pipe:0", "-f", "s16le", "pipe:1",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            )
+            out, _ = await proc.communicate(flac_bytes)
+            self.assertEqual(proc.returncode, 0)
+            return len(out)
+
+        len_short = await _decode_48k_pcm_len(flac_short)
+        len_padded = await _decode_48k_pcm_len(flac_padded)
+        # 700ms at 48kHz 16-bit mono = 67,200 bytes (allow small resampler filter tolerance)
+        self.assertAlmostEqual(len_padded - len_short, 67200, delta=64)
 
     async def test_buffered_mode_and_http_control_endpoints(self) -> None:
         cfg = gw.GatewayConfig(
