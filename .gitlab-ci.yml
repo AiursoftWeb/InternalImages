@@ -56,6 +56,27 @@ test_ha_voice_bridge:
         - HaVoiceBridge/**/*
         - .gitlab-ci.yml
 
+test_cicibox_gateway:
+  stage: test
+  script:
+    - |
+      set -o pipefail
+      tar -C "$CI_PROJECT_DIR" -cf - CiciBoxGateway |
+        docker run --rm -i -w /tmp python:3.12-slim sh -ec '
+          mkdir -p /workspace
+          tar -xf - -C /workspace
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
+          pip install -q --no-cache-dir aioesphomeapi webrtcvad-wheels aiohttp
+          python3 -m unittest discover -s /workspace/CiciBoxGateway -p "test_*.py" -v
+        '
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+      changes:
+        - CiciBoxGateway/**/*
+        - .gitlab-ci.yml
+
 .deploy_template:
   stage: deploy
   variables:
@@ -236,3 +257,13 @@ deploy_ha_voice_bridge:
   variables:
     IMAGE_NAME: "ha-voice-bridge"
     CONTEXT: "./HaVoiceBridge"
+
+deploy_cicibox_gateway:
+  extends: .deploy_template
+  needs:
+    - job: test_cicibox_gateway
+    - job: deploy_anduinos_internal
+      optional: true
+  variables:
+    IMAGE_NAME: "cicibox-gateway"
+    CONTEXT: "./CiciBoxGateway"
