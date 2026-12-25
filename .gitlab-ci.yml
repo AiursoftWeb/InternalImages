@@ -44,18 +44,6 @@ test_wyoming_bridge:
         - WyomingBridge/**/*
         - .gitlab-ci.yml
 
-test_ha_voice_bridge:
-  stage: test
-  script:
-    - python3 -m unittest discover -s "$CI_PROJECT_DIR/HaVoiceBridge" -v
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "master"'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH'
-      changes:
-        - HaVoiceBridge/**/*
-        - .gitlab-ci.yml
-
 test_cicibox_gateway:
   stage: test
   script:
@@ -247,16 +235,6 @@ deploy_wyoming_bridge:
   variables:
     IMAGE_NAME: "wyoming-bridge"
     CONTEXT: "./WyomingBridge"
-
-deploy_ha_voice_bridge:
-  extends: .deploy_template
-  needs:
-    - job: test_ha_voice_bridge
-    - job: deploy_anduinos_internal
-      optional: true
-  variables:
-    IMAGE_NAME: "ha-voice-bridge"
-    CONTEXT: "./HaVoiceBridge"
 
 deploy_cicibox_gateway:
   extends: .deploy_template
