@@ -154,4 +154,13 @@ We're also interested in your feedback on the future of this project. You can su
 
 ## License
 
-This repository does not currently declare a collection-wide license in a root LICENSE file. Individual bundled projects and image layers retain their own upstream licenses and notices; inspect the selected component before redistribution. Do not assume one license applies to every image in this collection.
+This repository is a multi-component collection and does not apply a single license across every bundled artifact. See [`LICENSE.md`](LICENSE.md) for the full licensing notice and MIT text.
+
+| Scope | License | Notes |
+|---|---|---|
+| Aiursoft-authored Dockerfiles, build scripts, and first-party services | **MIT License** | Copyright (c) 2026 Aiursoft (see [`LICENSE.md`](LICENSE.md)) |
+| `CodexProxy/source/` | **MIT License** | Copyright (c) 2026 YuCreate (see [`CodexProxy/source/LICENSE`](CodexProxy/source/LICENSE)) |
+| `Minecraft/papermc.jar` | **GPLv3** (upstream PaperMC) | Not covered by MIT; upstream source: <https://github.com/PaperMC/Paper> |
+| `Minecraft/Dynmap-3.6-spigot.jar` | **Apache-2.0** (upstream Dynmap) | Not covered by MIT; upstream source: <https://github.com/webbukkit/dynmap> |
+| `Minecraft/NoBoom-1.2.jar`, `Minecraft/NoEndermanGrief-1.14_1.0.9.jar`, `Minecraft/dungeon-now-loading-18.2-v1.19.4.zip` | Respective upstream licenses | Bundled third-party plugins/datapacks; inspect upstream terms before redistribution |
+| Container base image layers & installed packages | Respective upstream licenses | Retain their own upstream licenses and notices |
