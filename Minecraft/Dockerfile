@@ -25,6 +25,19 @@ for attempt in 1 2 3; do
 done
 EOF
 
+COPY --chmod=755 <<'EOF' /usr/local/bin/download-verified
+#!/bin/sh
+set -eu
+dir="$1"
+out="$2"
+expected_sha256="$3"
+url="$4"
+target="${dir%/}/${out}"
+rm -f "$target" "${target}.aria2"
+download --dir="$dir" --out="$out" "$url"
+printf '%s  %s\n' "$expected_sha256" "$target" | sha256sum -c -
+EOF
+
 RUN mkdir -p /app/plugins && \
     mkdir -p /app/world && \
     mkdir -p /app/world/datapacks && \
@@ -40,8 +53,10 @@ COPY ./bukkit.yml /app/bukkit.yml
 COPY ./server.properties /app/server.properties
 COPY ./ops.json /app/ops.json
 
-# Paper MC jar (pre-downloaded, PaperMC API no longer hosts old builds)
-COPY ./papermc.jar /app/papermc.jar
+# PaperMC 1.19.3 build 448 (official PaperMC Fill v3 object store)
+RUN download-verified /app papermc.jar \
+    3007f2c638d5f04ed32b6adaa33053fe3634ccfa74345c83d3ea4982d38db5dc \
+    "https://fill-data.papermc.io/v1/objects/3007f2c638d5f04ed32b6adaa33053fe3634ccfa74345c83d3ea4982d38db5dc/paper-1.19.3-448.jar"
 
 # Plugins
 # ================
@@ -61,27 +76,32 @@ RUN release=$(curl --fail --silent --show-error --location --retry 5 --connect-t
     viavUrl=$(printf '%s' "$release" | jq -er '(.assets[] | select(.browser_download_url | contains(".jar"))).browser_download_url') && \
     download --dir=/app/plugins --out=ViaVersion.jar "$viavUrl"
 
-# Dynmap
-#RUN wget -O /app/plugins/Dynmap.jar "https://dev.bukkit.org/projects/dynmap/files/latest"
-# The server already down.
-COPY ./Dynmap-3.6-spigot.jar /app/plugins/Dynmap.jar
+# Dynmap 3.6-899 for Spigot/Paper (official dynmap.us release)
+RUN download-verified /app/plugins Dynmap.jar \
+    b8c352f52ac551096c6015f010840787957b5e7371d6c057fe08f67d9aea2735 \
+    "https://dynmap.us/releases/Dynmap-3.6-spigot.jar"
 
-# NoEndermanGrief
-#RUN wget -O /app/plugins/NoEndermanGrief.jar "https://dev.bukkit.org/projects/no-enderman-grief2/files/latest"
-# The server already down.
-COPY ./NoEndermanGrief-1.14_1.0.9.jar /app/plugins/NoEndermanGrief.jar
+# NoEndermanGrief2 1.14_1.0.9 (official CurseForge/Bukkit CDN, project 344926 file 5509574)
+RUN download-verified /app/plugins NoEndermanGrief.jar \
+    1d72e362e9e16396806c376b7f5bc3a8ec4713c7eb27ffb6f085ff2ed6c56ba1 \
+    "https://mediafilez.forgecdn.net/files/5509/574/NoEndermanGrief-1.14_1.0.9.jar"
 
-# NoBoom
-COPY ./NoBoom-1.2.jar /app/plugins/NoBoom.jar
+# NoBoom 1.2 (Spiget resource 73776, pinned by exact SHA-256)
+RUN download-verified /app/plugins NoBoom.jar \
+    e6060622a48cdf7a0db4c9771b38acf940ac86879e026059363419ab87160f14 \
+    "https://api.spiget.org/v2/resources/73776/download"
 
 # Datapacks
 # ================
 RUN mkdir /datapacks
 RUN touch /datapacks/README.md
 
-# DungeonNowLoading
-COPY ./dungeon-now-loading-18.2-v1.19.4.zip /tmp/dnl.zip
-RUN unzip /tmp/dnl.zip -d /datapacks/dungeon-now-loading
+# DungeonNowLoading 18.2% for 1.19.3 (official CurseForge CDN, project 638535 file 4485581; extract datapack files only)
+RUN download-verified /tmp dnl.zip \
+    b834a6f83aebedfdea1137bf8807e7b8e694d14174091c821a2c16fef9320d81 \
+    "https://mediafilez.forgecdn.net/files/4485/581/dungeonnowloading-18.2-1.19.3.jar" && \
+    unzip /tmp/dnl.zip pack.mcmeta pack.png 'data/*' -d /datapacks/dungeon-now-loading && \
+    rm -f /tmp/dnl.zip
 
 # BlazeandCave's Advancements Pack
 RUN download --dir=/tmp --out=bap.zip "https://mediafilez.forgecdn.net/files/4366/827/BlazeandCave%27s Advancements Pack 1.15.3.zip"
